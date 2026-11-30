@@ -17,6 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+fig = [
+    "joblib"
+]
 gui = [
     "pyside6",
     "pyqtgraph"

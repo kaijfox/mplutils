@@ -9,6 +9,10 @@ except:
 from pathlib import Path
 import numpy as np
 import logging
+import re
+import warnings
+
+from .saved import save_fig, FIG_EXT
 
 try:
     from IPython.display import display, HTML
@@ -191,6 +195,37 @@ def _display_path_with_copy(paths):
     display(HTML("".join(html_parts)))
 
 
+_SPECIAL_SAVERS = {"fig": (save_fig, FIG_EXT)}
+
+# Reserved fmt key: the entry's value is the directory (relative to the plot's
+# directory) for plot-browser .plot.json sidecars, not an image format.
+META_KEY = "meta"
+
+
+def _normalize_formats(fmt):
+    """Return {format: relative_dir} from a str, list of str, or dict."""
+    if isinstance(fmt, dict):
+        return dict(fmt)
+    if isinstance(fmt, str):
+        fmt = [fmt]
+    return {f: "." for f in fmt}
+
+
+def _write_sidecar(sidecar, files, plot_name, root, labels):
+    """Write a plot-browser sidecar; warn (once) and carry on if unavailable."""
+    global _warned_no_pb
+    try:
+        import plotbrowser as pb
+    except ImportError:
+        if not _warned_no_pb:
+            warnings.warn("fmt has a 'meta' entry but plotbrowser is not installed; skipping metadata.")
+            _warned_no_pb = True
+        return None
+    return pb.write_sidecar(sidecar, files, plot_name, root=root, **labels)
+
+_warned_no_pb = False
+
+
 class plot_finalizer(object):
     singleton: ClassVar[Optional[Self]] = None
 
@@ -202,6 +237,12 @@ class plot_finalizer(object):
         self.display = kws.pop("display", True)
         self.despine = kws.pop("despine", True)
         self.allow_copy = kws.pop("allow_copy", False)
+        # plot-browser metadata (only used if fmt has a "meta" entry):
+        #   name_format: regex with named groups matched against `name`; group
+        #                "plot_name" sets the plot name, other groups become labels
+        #   meta_root:   folder scanned for the new-label notice (optional)
+        self.name_format = kws.pop("name_format", None)
+        self.meta_root = kws.pop("meta_root", None)
         self.kws = {"dpi": 300, "bbox_inches": "tight", **kws}
         plot_finalizer.singleton = self
 
@@ -216,8 +257,18 @@ class plot_finalizer(object):
         fmt=None,
         path=None,
         allow_copy=None,
+        plot_name=None,
+        labels=None,
         **kw,
     ):
+        """Finalize and save a figure.
+
+        If fmt has a "meta" entry ({"meta": <rel_dir>, ...}), also write a
+        plot-browser sidecar `<rel_dir>/<name>.plot.json`. Labels merge, later
+        overriding earlier: plotbrowser env/defaults/context (see `pb.set_defaults`) <
+        groups parsed from `name` by `name_format` < `labels` here. `plot_name`
+        is the argument, else the "plot_name" group of `name_format`, else `name`.
+        """
         if fig is None:
             fig = plt.gcf()
 
@@ -229,20 +280,52 @@ class plot_finalizer(object):
 
         if (name is not None) and (save and self.save or save == "force"):
             plot_dir = self.plot_dir if path is None else path
+            # Allows passing name = '<subpath>/<filename>'
+            plot_path = Path(plot_dir) / name
+            plot_dir = plot_path.parent
+            name = plot_path.name
+
             if not Path(plot_dir).exists():
-                logging.warn(f"Creating plot directory: {plot_dir}")
+                logging.warning(f"Creating plot directory: {plot_dir}")
                 Path(plot_dir).mkdir(parents=True, exist_ok=True)
 
-            # Handle fmt as list or single value
-            fmt = self.fmt if fmt is None else fmt
-            formats = fmt if isinstance(fmt, list) else [fmt]
+            # fmt may be a str, a list, or a {format: relative_dir} dict
+            formats = _normalize_formats(self.fmt if fmt is None else fmt)
+            meta_dir = formats.pop(META_KEY, None)
 
             # Save all formats and collect paths
             out_files = []
-            for format_type in formats:
-                out_file = str(plot_dir) + "/" + name + "." + format_type
+            files_by_fmt = {}
+            for format_type, rel_dir in formats.items():
+                out_dir = Path(plot_dir) / rel_dir
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if format_type in _SPECIAL_SAVERS:
+                    saver, ext = _SPECIAL_SAVERS[format_type]
+                    out_file = str(out_dir / f"{name}.{ext}")
+                    saver(fig, out_file)
+                else:
+                    out_file = str(out_dir / f"{name}.{format_type}")
+                    fig.savefig(out_file, **self.kws, **kw)
                 out_files.append(out_file)
-                fig.savefig(out_file, **self.kws, **kw)
+                files_by_fmt[format_type] = out_file
+
+            if meta_dir is not None:
+                meta = {}
+                if self.name_format is not None:
+                    m = re.match(self.name_format, name)
+                    if m is None:
+                        warnings.warn(f"name {name!r} does not match name_format")
+                    else:
+                        meta = {k: v for k, v in m.groupdict().items() if v is not None}
+                pname = plot_name or meta.pop("plot_name", None) or name
+                meta.pop("plot_name", None)
+                _write_sidecar(
+                    Path(plot_dir) / meta_dir / name,
+                    files_by_fmt,
+                    pname,
+                    self.meta_root,
+                    {**meta, **(labels or {})},
+                )
 
             # Display all paths once
             if allow_copy is True or (allow_copy is None and self.allow_copy):
@@ -253,6 +336,8 @@ class plot_finalizer(object):
 
         if display is True or (self.display and display is not False):
             plt.show(fig)
+        else:
+            plt.close(fig)
 
 
 def init_plt(plot_dir, style="vscode_dark", **kws) -> Tuple[colorset, plot_finalizer]:
