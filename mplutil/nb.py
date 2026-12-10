@@ -211,8 +211,11 @@ def _normalize_formats(fmt):
     return {f: "." for f in fmt}
 
 
-def _write_sidecar(sidecar, files, plot_name, root, labels):
-    """Write a plot-browser sidecar; warn (once) and carry on if unavailable."""
+def _write_sidecar(sidecar, files, plot_name, root, labels, name_labels=None):
+    """Write a plot-browser sidecar; warn (once) and carry on if unavailable.
+
+    name_labels are applied as an innermost context layer, so explicit `labels` override them
+    per path, including dropping children of a parent whose value changed."""
     global _warned_no_pb
     try:
         import plotbrowser as pb
@@ -221,7 +224,8 @@ def _write_sidecar(sidecar, files, plot_name, root, labels):
             warnings.warn("fmt has a 'meta' entry but plotbrowser is not installed; skipping metadata.")
             _warned_no_pb = True
         return None
-    return pb.write_sidecar(sidecar, files, plot_name, root=root, **labels)
+    with pb.context(**(name_labels or {})):
+        return pb.write_sidecar(sidecar, files, plot_name, root=root, **labels)
 
 _warned_no_pb = False
 
@@ -268,6 +272,9 @@ class plot_finalizer(object):
         overriding earlier: plotbrowser env/defaults/context (see `pb.set_defaults`) <
         groups parsed from `name` by `name_format` < `labels` here. `plot_name`
         is the argument, else the "plot_name" group of `name_format`, else `name`.
+        Hierarchical labels: a key is a path, written `view__hue` (or "view.hue" in
+        `labels`) for the `hue` label under `view`; changing `view` in a later layer
+        drops the `view.*` labels set by earlier layers. Regex groups use `__` too.
         """
         if fig is None:
             fig = plt.gcf()
@@ -324,7 +331,8 @@ class plot_finalizer(object):
                     files_by_fmt,
                     pname,
                     self.meta_root,
-                    {**meta, **(labels or {})},
+                    labels or {},
+                    name_labels=meta,
                 )
 
             # Display all paths once
