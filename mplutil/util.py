@@ -6,6 +6,10 @@ import matplotlib.ticker as mpl_ticks
 import matplotlib.colors as mpl_color
 from contextlib import contextmanager
 from matplotlib.collections import LineCollection
+from typing import Tuple
+import matplotlib as mpl
+from matplotlib.figure import Figure
+from matplotlib.axes import Axes
 import logging
 import math
 
@@ -18,9 +22,21 @@ def axes_off(ax, y = True, x = True):
     # remove ticks and axes
     if x:
         ax.set_xticks([])
+        ax.spines['bottom'].set_visible(False)
     if y:
         ax.set_yticks([])
-    sns.despine(ax=ax, left=y, bottom=x)
+        ax.spines['left'].set_visible(False)
+
+
+def legend_off(ax):
+    # run on each axis if an array of axes
+    if hasattr(ax, "__len__"):
+        for a in np.array(ax).ravel():
+            legend_off(a)
+        return
+    # remove the legend, if there is one
+    if ax.get_legend() is not None:
+        ax.get_legend().remove()
 
 
 def legend(ax, handles_labels=None, **kw):
@@ -47,8 +63,14 @@ def legend(ax, handles_labels=None, **kw):
 def label(ax, x=None, y=None, t=None, z=None):
     # run on each axis if an array of axes
     if hasattr(ax, "__len__"):
-        for a in np.array(ax).ravel():
-            label(a, x=x, y=y, t=t)
+        ax = np.asarray(ax)
+        unsqueeze = np.atleast_1d if ax.ndim == 1 else np.atleast_2d
+        x = np.broadcast_to(unsqueeze(x), ax.shape)
+        y = np.broadcast_to(unsqueeze(y), ax.shape)
+        t = np.broadcast_to(unsqueeze(t), ax.shape)
+        z = np.broadcast_to(unsqueeze(z), ax.shape)
+        for a, x_, y_, t_, z_ in zip(ax.ravel(), x.ravel(), y.ravel(), t.ravel(), z.ravel()):
+            label(a, x=x_, y=y_, t=t_, z=z_)
         return
     # set labels
     if x is not None:
@@ -1080,6 +1102,16 @@ def grouped_violin_points(
         xtick_kw=xtick_kw,
     )
 
+def ecdf(arr, axis=None):
+    """Compute the empirical CDF of an array.
+    """
+    # Sort the data
+    sorted_arr = np.sort(arr, axis=axis)
+    # Compute the ECDF values
+    N = arr.shape[axis] if axis is not None else arr.size
+    ecdf_values = np.arange(1, N + 1) / N
+    return sorted_arr, ecdf_values
+
 def _process_gridspec_kw(hspace=None, wspace=None,
                             left=None, right=None, top=None, bottom=None, **subplot_kw):
     """Roll up gridspec kwargs to pass to subplot functions
@@ -1175,7 +1207,7 @@ def subplots(ax_size, grid_size=(1, 1), fig=None, **subplot_kw):
         return fig, ax.squeeze()
     return fig, ax
 
-def flat_grid(total, n_col, ax_size, fig = None, **subplot_kw):
+def flat_grid(total, n_col, ax_size, fig = None, **subplot_kw,) -> Tuple[Figure, np.ndarray | Axes, np.ndarray]:
     n_row = int(np.ceil(total / n_col))
     subplot_kw = _process_gridspec_kw(**subplot_kw)
     if fig is None:
@@ -1218,6 +1250,24 @@ def flat_subfig_grid(total, n_col, ax_size, fig = None, **gs_kw):
     return fig, ax, ax_grid
 
 
+
+def add_cax(fig, ax, width=0.1, pad=0.05, h_interval = [0, 1]):
+    # get ax position in figure coordinates
+    pos = ax.get_position()
+    # convert width & padding from inches to figure coordinates
+    fig_width = fig.get_figwidth()
+    width = width / fig_width
+    pad = pad / fig_width
+    # calculate cax position
+    cax_x, cax_w = pos.x1 + pad, width
+    cax_y0 = pos.y0 + h_interval[0] * pos.height
+    cax_h = (h_interval[1] - h_interval[0]) * pos.height
+    # Add and return
+    cax = fig.add_axes([cax_x, cax_y0, cax_w, cax_h])
+    return cax
+    
+
+
 def ci(
     arr,
     stat=np.mean,
@@ -1250,6 +1300,43 @@ def lighten(c, factor):
 def darken(c, factor):
     c = np.array(mpl_color.to_rgba(c))
     return (1 - factor) * c + factor * np.array([0, 0, 0, c[3]])
+
+
+def uniform_cmap(colormap, n=256, name=None):
+    """
+    Resample a colormap so that equal steps along it look equally different.
+
+    The colors of `colormap` are kept; only where along the map each one sits
+    changes. Perceptual distance is CIEDE2000 between neighboring colors,
+    summed along the map.
+
+    Args:
+        colormap (matplotlib.colors.Colormap or cmap.Colormap):
+            Any colormap that can be called on an array in [0, 1].
+
+        n (int, optional): Number of colors in the result. Defaults to 256.
+
+        name (str, optional): Name of the result. Defaults to the name of
+            `colormap` with "_uniform" appended.
+
+    Returns:
+        matplotlib.colors.LinearSegmentedColormap
+    """
+    from skimage.color import rgb2lab, deltaE_ciede2000
+
+    # sample the map more densely than its lookup table, and keep one sample per table entry
+    x = np.linspace(0, 1, 16 * n)
+    rgba = np.asarray(colormap(x))
+    new = np.concatenate([[True], np.any(np.diff(rgba, axis=0) != 0, axis=1)])
+    x, rgba = x[new], rgba[new]
+    # perceptual distance traveled along the map up to each entry
+    lab = rgb2lab(rgba[None, :, :3])[0]
+    dist = np.concatenate([[0], np.cumsum(deltaE_ciede2000(lab[:-1], lab[1:]))])
+    # colors, interpolated between entries, at equal perceptual distances apart
+    at = np.interp(np.linspace(0, dist[-1], n), dist, x)
+    colors = np.stack([np.interp(at, x, channel) for channel in rgba.T], axis=1)
+    name = name or f"{getattr(colormap, 'name', 'cmap')}_uniform"
+    return mpl_color.LinearSegmentedColormap.from_list(name, colors, N=n)
 
 
 def stem_bar(y, center, as_kw=True):
